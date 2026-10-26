@@ -222,6 +222,8 @@ struct alignas(64) Opt {
     uint8_t havePrev;
     uint8_t scored;  // a quote of the current volatility cycle has been scored
     uint8_t badFresh;
+    uint32_t quoteGen;      // underlying generation at the moment this quote was returned
+    uint32_t prevQuoteGen;  // generation of the previous scored quote
 };
 
 struct Under {
@@ -231,6 +233,7 @@ struct Under {
     int32_t end;
     int32_t nActive;
     int32_t nWait;
+    uint32_t gen;  // bumped on every change to S, so quotes can be compared only at the same spot
     bool hasS;
 };
 
@@ -271,26 +274,20 @@ public:
         if (__builtin_expect(!ready_, 0)) finalize();
         ++now_;
 
-        if (!previousScores.empty()) handleScores(previousScores);
-
         affectedU_ = -1;
         affectedV_ = -1;
-        if (update.type == 'U') {
-            const int u = underMap_.find(update.instrumentId);
-            if (u >= 0) onUnderlying(u, update.value);
-        } else if (update.type == 'V') {
-            const int i = optMap_.find(update.instrumentId);
-            if (i >= 0) onVolatility(i, update.value);
-        }
+        if (update.type == 'U') affectedU_ = underMap_.find(update.instrumentId);
+        else if (update.type == 'V') affectedV_ = optMap_.find(update.instrumentId);
+
+        if (!previousScores.empty()) handleScores(previousScores);
+
+        if (affectedU_ >= 0) onUnderlying(affectedU_, update.value);
+        else if (affectedV_ >= 0) onVolatility(affectedV_, update.value);
         prevU_ = affectedU_;
         prevV_ = affectedV_;
 
-        if (carry_) {
-            retFromActive_ = true;
-            if (nAct_ == 0) return {};
-            return std::vector<Valuation>(act_.data(), act_.data() + nAct_);
-        }
-        return buildAffected();
+        if (carry_) return emitActive();
+        return emitAffected();
     }
 
 private:
@@ -305,7 +302,7 @@ private:
         underIds.erase(std::unique(underIds.begin(), underIds.end()), underIds.end());
         underMap_.build(underIds);
 
-        under_.assign(underIds.size(), Under{0.0, 0.0, 0, 0, 0, 0, false});
+        under_.assign(underIds.size(), Under{0.0, 0.0, 0, 0, 0, 0, 0, false});
         std::vector<int32_t> underOf(n);
         for (size_t k = 0; k < n; ++k) {
             underOf[k] = underMap_.find(regs_[k].underlyingId);
@@ -341,7 +338,7 @@ private:
 
         act_.resize(n + 1);
         actIdx_.resize(n + 1);
-        retIdx_.reserve(n + 1);
+        lastIdx_.reserve(n + 1);
         pendingStop_.reserve(n + 1);
         regs_.clear();
         regs_.shrink_to_fit();
@@ -402,7 +399,13 @@ private:
         o.lastQuoteTime = now_;
         const double floor = gap == 1 ? stepFloor_ : stepFloor_ * std::sqrt(static_cast<double>(gap));
         if (o.step < floor) o.step = floor;
-        if (o.havePrev && o.sigQ != o.sigQPrev) {
+
+        // Profit is |price - ref| (plus an unpublished scale). price depends on S and
+        // sigma; ref also moves with the true spot and the hidden true vol. A profit
+        // delta is therefore a volatility signal only when the two quotes used the
+        // same observed S. Same-S pairs occur on carry/dither ticks, not after a U.
+        const bool sameSpot = o.havePrev && o.quoteGen == o.prevQuoteGen;
+        if (sameSpot && o.sigQ != o.sigQPrev) {
             const double slope = (profit - o.pPrev) * (o.sigQ - o.sigQPrev);
             const int8_t g = slope > 0.0 ? 1 : (slope < 0.0 ? -1 : 0);
             if (g != 0) {
@@ -414,10 +417,20 @@ private:
                 o.sigHat = std::max(o.sigHat + g * o.step, kMinSigma);
                 o.lastG = g;
             }
+        } else if (!sameSpot) {
+            o.lastG = 0;
         }
         o.havePrev = 1;
         o.pPrev = profit;
         o.sigQPrev = o.sigQ;
+        o.prevQuoteGen = o.quoteGen;
+
+        // A dither is only a volatility probe if the next returned price is still
+        // at this S. This tick's underlying update would mix spot into the quote.
+        if (o.under == affectedU_) {
+            o.sigQ = o.sigHat;
+            return;
+        }
 
         o.side = static_cast<int8_t>(-o.side);
         o.sigQ = std::max(o.sigHat + o.side * LLC_DITHER * o.step, kMinSigma);
@@ -436,16 +449,23 @@ private:
         act_[o.pos].price = price;
     }
 
+    // previousScores lists only the valuations the grader actually scored, in the
+    // order we returned them. Ignored entries (NaN / inf / unknown id / extras)
+    // are omitted, so score[k] is not assumed to belong to lastIdx_[k].
     void handleScores(const std::vector<Score>& scores) {
-        const size_t ns = scores.size();
-        const int32_t* idx = retFromActive_ ? actIdx_.data() : retIdx_.data();
-        const size_t nidx = retFromActive_ ? static_cast<size_t>(nAct_) : retIdx_.size();
         const bool carryTracking = carry_ && carryCount_ < LLC_CARRY_SAMPLES;
         pendingStop_.clear();
-        for (size_t k = 0; k < ns; ++k) {
-            const Score& sc = scores[k];
-            int32_t i = k < nidx ? idx[k] : -1;
-            if (i < 0 || opt_[i].id != sc.optionId) {
+        size_t scan = 0;
+        for (const Score& sc : scores) {
+            int32_t i = -1;
+            while (scan < lastIdx_.size()) {
+                const int32_t cand = lastIdx_[scan++];
+                if (cand >= 0 && static_cast<size_t>(cand) < opt_.size() && opt_[cand].id == sc.optionId) {
+                    i = cand;
+                    break;
+                }
+            }
+            if (i < 0) {
                 i = optMap_.find(sc.optionId);
                 if (i < 0) continue;
             }
@@ -455,6 +475,7 @@ private:
             }
             onScore(i, sc.profit);
         }
+        lastIdx_.clear();
         for (const int32_t i : pendingStop_) {
             if (opt_[i].state == kActive) deactivate(i, kStopped);
         }
@@ -465,6 +486,7 @@ private:
         Under& U = under_[u];
         affectedU_ = u;
         if (!(S > 0.0) || !std::isfinite(S)) {
+            if (U.hasS) ++U.gen;
             U.hasS = false;
             U.nWait = 0;
             for (int32_t i = U.beg; i < U.end; ++i) {
@@ -477,6 +499,7 @@ private:
             }
             return;
         }
+        if (!U.hasS || U.S != S) ++U.gen;
         const double lnS = std::log(S);
         U.S = S;
         U.lnS = lnS;
@@ -535,6 +558,8 @@ private:
         o.losses = 0;
         o.havePrev = 0;
         o.scored = 0;
+        o.prevQuoteGen = 0;
+        o.quoteGen = 0;
         o.sigQ = o.sigHat;
         o.price = expandAt(o, U.S, U.lnS, o.sigQ);
         if (!std::isfinite(o.price) || (o.badFresh >= LLC_BAD_FRESH_LIMIT && (o.vCount & 7) != 0)) {
@@ -544,26 +569,43 @@ private:
         activate(i);
     }
 
-    std::vector<Valuation> buildAffected() {
-        retFromActive_ = false;
-        retIdx_.clear();
+    void stampQuoteGens() {
+        for (const int32_t i : lastIdx_) {
+            opt_[i].quoteGen = under_[opt_[i].under].gen;
+        }
+    }
+
+    std::vector<Valuation> emitFromLast() {
+        stampQuoteGens();
+        if (lastIdx_.empty()) return {};
+        std::vector<Valuation> out(lastIdx_.size());
+        for (size_t k = 0; k < lastIdx_.size(); ++k) {
+            const Opt& o = opt_[lastIdx_[k]];
+            out[k] = Valuation{o.id, o.price};
+        }
+        return out;
+    }
+
+    std::vector<Valuation> emitActive() {
+        lastIdx_.assign(actIdx_.data(), actIdx_.data() + nAct_);
+        stampQuoteGens();
+        if (nAct_ == 0) return {};
+        return std::vector<Valuation>(act_.data(), act_.data() + nAct_);
+    }
+
+    std::vector<Valuation> emitAffected() {
+        lastIdx_.clear();
         if (affectedU_ >= 0) {
             const Under& U = under_[affectedU_];
             if (U.nActive > 0) {
                 for (int32_t i = U.beg; i < U.end; ++i) {
-                    if (opt_[i].pos >= 0) retIdx_.push_back(i);
+                    if (opt_[i].pos >= 0) lastIdx_.push_back(i);
                 }
             }
         } else if (affectedV_ >= 0 && opt_[affectedV_].pos >= 0) {
-            retIdx_.push_back(affectedV_);
+            lastIdx_.push_back(affectedV_);
         }
-        if (retIdx_.empty()) return {};
-        std::vector<Valuation> out(retIdx_.size());
-        for (size_t k = 0; k < retIdx_.size(); ++k) {
-            const Opt& o = opt_[retIdx_[k]];
-            out[k] = Valuation{o.id, o.price};
-        }
-        return out;
+        return emitFromLast();
     }
 
     std::vector<Option> regs_;
@@ -584,8 +626,7 @@ private:
     std::vector<int32_t> actIdx_;
     int32_t nAct_ = 0;
 
-    std::vector<int32_t> retIdx_;
-    bool retFromActive_ = true;
+    std::vector<int32_t> lastIdx_;  // option indices of the last returned valuations, in return order
 
     std::vector<int32_t> pendingStop_;
 
