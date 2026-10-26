@@ -42,12 +42,28 @@
 #ifndef LLC_NAIVE
 #define LLC_NAIVE 0  // baseline: quote every priceable option whenever it changes, ignore feedback
 #endif
-
+#ifndef LLC_ONE_SIDED
+#define LLC_ONE_SIDED 1  // quote with only S when the missing vol barely moves the price
+#endif
+#ifndef LLC_DEFAULT_SIG
+#define LLC_DEFAULT_SIG 0.2  // prior vol when this option has never seen a V
+#endif
+#ifndef LLC_ONE_SIG_ERR
+#define LLC_ONE_SIG_ERR 0.2  // assumed |Δσ| used to decide whether a one-sided quote is safe
+#endif
+#ifndef LLC_ONE_ABS
+#define LLC_ONE_ABS 0.03  // max expected |dC| from the missing vol
+#endif
+#ifndef LLC_ONE_REL
+#define LLC_ONE_REL 0.02  // same cap as a fraction of the current price
+#endif
+#ifndef LLC_ONE_SAMPLES
+#define LLC_ONE_SAMPLES 32  // one-sided quotes to observe before judging whether they pay
+#endif
 namespace {
 
 constexpr double kRate = 0.04;
 constexpr double kMinSigma = 1e-4;
-constexpr double kReexpand = 0.02;  // max volatility distance served by the Taylor expansion
 
 // Normal CDF and pdf: table of N(x0) and pdf(x0) on a 1/128 grid, plus Taylor
 // expansions around the nearest node. |x - x0| <= 1/256 keeps the error near 1e-16.
@@ -190,11 +206,10 @@ enum : uint8_t {
 };
 
 struct alignas(64) Opt {
-    // Price expansion around sig0 at the current underlying price.
+    // Exact price and vega at sig0 and the current underlying price.
     double sig0;
     double c0;
     double vega;
-    double volga;
     double price;   // last quoted price
     double sigQ;    // volatility behind the last quoted price
     double sigHat;  // current volatility estimate
@@ -219,6 +234,8 @@ struct alignas(64) Opt {
     uint8_t havePrev;
     uint8_t scored;  // a quote of the current volatility cycle has been scored
     uint8_t badFresh;
+    uint8_t oneSided;  // quoted from S alone with a prior vol
+    uint8_t skipOne;   // one-sided quote lost; wait for a real V
     uint32_t quoteGen;      // underlying generation at the moment this quote was returned
     uint32_t prevQuoteGen;  // generation of the previous scored quote
 };
@@ -226,21 +243,22 @@ struct alignas(64) Opt {
 struct Under {
     double S;
     double lnS;
+    double sigBorrow;  // last valid vol seen on any option of this underlying
     int32_t beg;
     int32_t end;
     int32_t nActive;
     int32_t nWait;
     uint32_t gen;  // bumped on every change to S, so quotes can be compared only at the same spot
     bool hasS;
+    bool hasSigBorrow;
 };
 
-// Prices the option at volatility sig and stores the expansion used for nearby volatilities.
+// Prices the option exactly at volatility sig and stores its vega.
 inline double expandAt(Opt& o, double S, double lnS, double sig) {
     o.sig0 = sig;
     if (o.sqrtT == 0.0 || !(sig > 0.0)) {
         o.c0 = std::max(S - o.kDisc, 0.0);
         o.vega = 0.0;
-        o.volga = 0.0;
         return o.c0;
     }
     const double sst = sig * o.sqrtT;
@@ -252,19 +270,11 @@ inline double expandAt(Opt& o, double S, double lnS, double sig) {
     if (!std::isfinite(c)) {
         o.c0 = c;
         o.vega = 0.0;
-        o.volga = 0.0;
         return c;
     }
     o.c0 = c > 0.0 ? c : 0.0;
     o.vega = S * pdf1 * o.sqrtT;
-    o.volga = o.vega * d1 * d2 / sig;
     return o.c0;
-}
-
-inline double priceNear(const Opt& o, double sig) {
-    const double ds = sig - o.sig0;
-    const double c = o.c0 + ds * (o.vega + 0.5 * ds * o.volga);
-    return c > 0.0 ? c : 0.0;
 }
 
 class Solution : public ISolution {
@@ -305,7 +315,7 @@ private:
         underIds.erase(std::unique(underIds.begin(), underIds.end()), underIds.end());
         underMap_.build(underIds);
 
-        under_.assign(underIds.size(), Under{0.0, 0.0, 0, 0, 0, 0, 0, false});
+        under_.assign(underIds.size(), Under{0.0, 0.0, 0.0, 0, 0, 0, 0, 0, false, false});
         std::vector<int32_t> underOf(n);
         for (size_t k = 0; k < n; ++k) {
             underOf[k] = underMap_.find(regs_[k].underlyingId);
@@ -343,6 +353,8 @@ private:
         actIdx_.resize(n + 1);
         lastIdx_.reserve(n + 1);
         pendingStop_.reserve(n + 1);
+        seenScore_.reserve(n + 1);
+        hitScore_.assign(n, 0);
         regs_.clear();
         regs_.shrink_to_fit();
     }
@@ -381,6 +393,7 @@ private:
         if (LLC_NAIVE) return;
 
         if (carried && profit <= 0.0) {
+            if (o.oneSided) o.skipOne = 1;
             pendingStop_.push_back(i);
             return;
         }
@@ -388,6 +401,7 @@ private:
         if (!o.scored) {
             o.scored = 1;
             if (profit < 0.0) {
+                if (o.oneSided) o.skipOne = 1;
                 if (o.badFresh < 255) ++o.badFresh;
                 pendingStop_.push_back(i);
                 return;
@@ -444,13 +458,8 @@ private:
 
         o.side = static_cast<int8_t>(-o.side);
         o.sigQ = std::max(o.sigHat + o.side * LLC_DITHER * o.step, kMinSigma);
-        double price;
-        if (std::fabs(o.sigQ - o.sig0) <= kReexpand) {
-            price = priceNear(o, o.sigQ);
-        } else {
-            const Under& u = under_[o.under];
-            price = expandAt(o, u.S, u.lnS, o.sigQ);
-        }
+        const Under& u = under_[o.under];
+        const double price = expandAt(o, u.S, u.lnS, o.sigQ);
         if (!std::isfinite(price)) {
             pendingStop_.push_back(i);
             return;
@@ -465,6 +474,7 @@ private:
     void handleScores(const std::vector<Score>& scores) {
         const bool carryTracking = carry_ && carryCount_ < LLC_CARRY_SAMPLES;
         pendingStop_.clear();
+        seenScore_.clear();
         size_t scan = 0;
         for (const Score& sc : scores) {
             int32_t i = -1;
@@ -479,13 +489,23 @@ private:
                 i = optMap_.find(sc.optionId);
                 if (i < 0) continue;
             }
+            if (static_cast<size_t>(i) < hitScore_.size() && hitScore_[i]) continue;
+            if (static_cast<size_t>(i) < hitScore_.size()) {
+                hitScore_[i] = 1;
+                seenScore_.push_back(i);
+            }
             const bool carried = opt_[i].under != prevU_ && i != prevV_;
             if (carryTracking && carried && std::isfinite(sc.profit)) {
                 carrySum_ += sc.profit;
                 ++carryCount_;
             }
+            if (oneSided_ && opt_[i].oneSided && std::isfinite(sc.profit)) {
+                oneSum_ += sc.profit;
+                if (++oneCount_ >= LLC_ONE_SAMPLES && oneSum_ <= 0.0) oneSided_ = false;
+            }
             onScore(i, sc.profit, carried);
         }
+        for (const int32_t i : seenScore_) hitScore_[i] = 0;
         lastIdx_.clear();
         for (const int32_t i : pendingStop_) {
             if (opt_[i].state == kActive) deactivate(i, kStopped);
@@ -502,9 +522,12 @@ private:
             U.nWait = 0;
             for (int32_t i = U.beg; i < U.end; ++i) {
                 Opt& o = opt_[i];
-                if (o.pos >= 0) deactivate(i, kWaitS);
-                if (o.state != kNoVol) {
-                    o.state = kWaitS;
+                const bool sided = o.oneSided;
+                if (o.pos >= 0) deactivate(i, sided ? kNoVol : kWaitS);
+                if (sided) {
+                    o.oneSided = 0;
+                    o.state = kNoVol;
+                } else if (o.state == kWaitS) {
                     ++U.nWait;
                 }
             }
@@ -515,7 +538,7 @@ private:
         U.S = S;
         U.lnS = lnS;
         U.hasS = true;
-        if (U.nActive == 0 && U.nWait == 0) return;
+        if (U.nActive == 0 && U.nWait == 0 && !oneSided_) return;
         Valuation* act = act_.data();
         const bool waiting = U.nWait > 0;
         U.nWait = 0;
@@ -524,10 +547,16 @@ private:
             if (o.pos >= 0) {
                 const double p = expandAt(o, S, lnS, o.sigQ);
                 o.price = p;
-                if (!std::isfinite(p)) deactivate(i, kStopped);
-                else act[o.pos].price = p;
+                if (!std::isfinite(p) || (o.oneSided && !volInsensitive(o, oneSigErr(U)))) {
+                    deactivate(i, o.oneSided ? kNoVol : kStopped);
+                    o.oneSided = 0;
+                } else {
+                    act[o.pos].price = p;
+                }
             } else if (waiting && o.state == kWaitS) {
                 startCycle(i);
+            } else if (oneSided_ && o.state == kNoVol) {
+                startOneSided(i);
             }
         }
     }
@@ -539,6 +568,7 @@ private:
             if (o.pos >= 0) deactivate(i, kNoVol);
             else if (o.state == kWaitS) --under_[o.under].nWait;
             o.state = kNoVol;
+            o.oneSided = 0;
             o.sigHat = 0.0;
             o.sigQ = 0.0;
             return;
@@ -555,7 +585,10 @@ private:
         ++o.vCount;
         o.sigHat = sig;
         o.sigQ = sig;
+        o.skipOne = 0;
         Under& U = under_[o.under];
+        U.sigBorrow = sig;
+        U.hasSigBorrow = true;
         if (!U.hasS) {
             if (o.pos >= 0) deactivate(i, kWaitS);
             if (o.state != kWaitS) {
@@ -581,6 +614,8 @@ private:
         o.prevQuoteGen = 0;
         o.quoteGen = 0;
         o.sigQ = o.sigHat;
+        o.oneSided = 0;
+        o.skipOne = 0;
         o.price = expandAt(o, U.S, U.lnS, o.sigQ);
         if (!std::isfinite(o.price)) {
             o.state = kStopped;
@@ -589,10 +624,55 @@ private:
         activate(i);
     }
 
+    inline double oneSigErr(const Under& U) const {
+        return U.hasSigBorrow ? 0.5 * LLC_ONE_SIG_ERR : LLC_ONE_SIG_ERR;
+    }
+
+    inline bool volInsensitive(const Opt& o, double dsig) const {
+        const double err = std::fabs(o.vega) * dsig;
+        const double cap = std::max(LLC_ONE_ABS, LLC_ONE_REL * std::max(o.price, 0.0));
+        return err <= cap;
+    }
+
+    inline double sigmaPrior(const Under& U) const {
+        if (U.hasSigBorrow && U.sigBorrow > 0.0) return U.sigBorrow;
+        return LLC_DEFAULT_SIG;
+    }
+
+    // S is known, σ is not. Quote only when a reasonable vol band barely moves the price
+    // (deep ITM, tiny T). A missing S is never filled in: Black–Scholes has no price then.
+    void startOneSided(int32_t i) {
+        Opt& o = opt_[i];
+        if (o.skipOne) return;
+        const Under& U = under_[o.under];
+        const double sig = sigmaPrior(U);
+        o.step = stepFloor_;
+        o.lastQuoteTime = now_;
+        o.side = 1;
+        o.lastG = 0;
+        o.losses = 0;
+        o.havePrev = 0;
+        o.scored = 0;
+        o.prevQuoteGen = 0;
+        o.quoteGen = 0;
+        o.sigHat = sig;
+        o.sigQ = sig;
+        o.oneSided = 1;
+        o.price = expandAt(o, U.S, U.lnS, sig);
+        if (!std::isfinite(o.price) || !volInsensitive(o, oneSigErr(U))) {
+            o.oneSided = 0;
+            o.state = kNoVol;
+            return;
+        }
+        activate(i);
+    }
+
     void stampQuoteGens() {
+#if LLC_TRACK
         for (const int32_t i : lastIdx_) {
             opt_[i].quoteGen = under_[opt_[i].under].gen;
         }
+#endif
     }
 
     std::vector<Valuation> emitFromLast() {
@@ -649,6 +729,8 @@ private:
     std::vector<int32_t> lastIdx_;  // option indices of the last returned valuations, in return order
 
     std::vector<int32_t> pendingStop_;
+    std::vector<int32_t> seenScore_;   // options that received a score on this call
+    std::vector<uint8_t> hitScore_;    // set for those options, cleared before return
 
     int32_t affectedU_ = -1;
     int32_t affectedV_ = -1;
@@ -658,6 +740,10 @@ private:
     bool carry_ = LLC_CARRY != 0 && !LLC_NAIVE;
     double carrySum_ = 0.0;
     int64_t carryCount_ = 0;
+
+    bool oneSided_ = LLC_ONE_SIDED != 0 && !LLC_NAIVE;
+    double oneSum_ = 0.0;
+    int64_t oneCount_ = 0;
 };
 
 void prepareHeap() {
