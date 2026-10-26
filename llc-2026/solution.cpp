@@ -37,10 +37,7 @@
 #define LLC_CARRY 1  // re-quote unaffected options on every call while they are profitable
 #endif
 #ifndef LLC_CARRY_SAMPLES
-#define LLC_CARRY_SAMPLES 4096  // carry quotes to observe before judging whether they pay
-#endif
-#ifndef LLC_BAD_FRESH_LIMIT
-#define LLC_BAD_FRESH_LIMIT 3  // consecutive losing fresh quotes before an option is mostly skipped
+#define LLC_CARRY_SAMPLES 64  // carry quotes to observe before judging whether they pay
 #endif
 #ifndef LLC_NAIVE
 #define LLC_NAIVE 0  // baseline: quote every priceable option whenever it changes, ignore feedback
@@ -252,6 +249,12 @@ inline double expandAt(Opt& o, double S, double lnS, double sig) {
     double pdf1;
     const double n1 = normCdfPdf(d1, pdf1);
     const double c = S * n1 - o.kDisc * normCdf(d2);
+    if (!std::isfinite(c)) {
+        o.c0 = c;
+        o.vega = 0.0;
+        o.volga = 0.0;
+        return c;
+    }
     o.c0 = c > 0.0 ? c : 0.0;
     o.vega = S * pdf1 * o.sqrtT;
     o.volga = o.vega * d1 * d2 / sig;
@@ -370,10 +373,17 @@ private:
     }
 
     // Learns from the profit of the option's previous quote and picks its next quote.
-    inline void onScore(int32_t i, double profit) {
+    // `carried` means that quote was sent on a tick that did not update this option's
+    // S or sigma, so a non-positive score is a stale quote that should not be repeated.
+    inline void onScore(int32_t i, double profit, bool carried) {
         Opt& o = opt_[i];
         if (o.state != kActive || !std::isfinite(profit)) return;
         if (LLC_NAIVE) return;
+
+        if (carried && profit <= 0.0) {
+            pendingStop_.push_back(i);
+            return;
+        }
 
         if (!o.scored) {
             o.scored = 1;
@@ -469,11 +479,12 @@ private:
                 i = optMap_.find(sc.optionId);
                 if (i < 0) continue;
             }
-            if (carryTracking && opt_[i].under != prevU_ && i != prevV_ && std::isfinite(sc.profit)) {
+            const bool carried = opt_[i].under != prevU_ && i != prevV_;
+            if (carryTracking && carried && std::isfinite(sc.profit)) {
                 carrySum_ += sc.profit;
                 ++carryCount_;
             }
-            onScore(i, sc.profit);
+            onScore(i, sc.profit, carried);
         }
         lastIdx_.clear();
         for (const int32_t i : pendingStop_) {
@@ -513,7 +524,8 @@ private:
             if (o.pos >= 0) {
                 const double p = expandAt(o, S, lnS, o.sigQ);
                 o.price = p;
-                act[o.pos].price = p;
+                if (!std::isfinite(p)) deactivate(i, kStopped);
+                else act[o.pos].price = p;
             } else if (waiting && o.state == kWaitS) {
                 startCycle(i);
             }
@@ -523,7 +535,15 @@ private:
     void onVolatility(int i, double sigma) {
         Opt& o = opt_[i];
         affectedV_ = i;
-        const double sig = sigma > 0.0 && std::isfinite(sigma) ? sigma : 0.0;
+        if (!(sigma > 0.0) || !std::isfinite(sigma)) {
+            if (o.pos >= 0) deactivate(i, kNoVol);
+            else if (o.state == kWaitS) --under_[o.under].nWait;
+            o.state = kNoVol;
+            o.sigHat = 0.0;
+            o.sigQ = 0.0;
+            return;
+        }
+        const double sig = sigma;
         if (o.vCount > 0 && now_ > o.lastVTime) {
             const double d = sig - o.lastVSig;
             driftSq_ += d * d;
@@ -562,7 +582,7 @@ private:
         o.quoteGen = 0;
         o.sigQ = o.sigHat;
         o.price = expandAt(o, U.S, U.lnS, o.sigQ);
-        if (!std::isfinite(o.price) || (o.badFresh >= LLC_BAD_FRESH_LIMIT && (o.vCount & 7) != 0)) {
+        if (!std::isfinite(o.price)) {
             o.state = kStopped;
             return;
         }
